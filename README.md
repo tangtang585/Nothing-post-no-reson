@@ -1,18 +1,9 @@
 # Global Shared Linux Terminal
 
-A public room where all visitors type into one persistent Alpine Linux shell.
+A public, real-time shared Alpine Linux terminal interface. All visitors see one shared screen and command history.
 
-## Deployment requirements
-This app needs a persistent Docker host with WebSocket support. A static host or Vercel serverless function is not suitable for a persistent PTY process.
+## Safety design
+This is a restricted public command console, not an unrestricted shell. It intentionally supports only help, clear, pwd, whoami, id, uname, hostname, date, ls, cat, and echo. Shell operators, scripts, network tools, arbitrary command execution, and file modification are disabled. File reads are confined to /workspace.
 
-Build the included Dockerfile, then run with strict isolation:
-- memory limit 512 MB, CPU limit 1, PID limit 128
-- drop all Linux capabilities; no-new-privileges
-- read-only root filesystem
-- tmpfs only for /tmp and /workspace
-- **network disabled** (no outbound access)
-- no host mounts, Docker socket, secrets, or privileged mode
-
-The shell is shared by every visitor. Anyone can type commands and see output. Do not enter passwords, tokens, private data, or personal files. Add moderation, stronger rate limiting, and monitoring before public launch.
-
-The session is reset after 30 minutes with no connected visitors.
+## Deploy
+Requires a persistent Docker web service with WebSocket support. Do not deploy as a static site or serverless function. Keep the container non-root, isolated, and without host mounts or secrets. Use a resource-limited container and do not expose private files.
