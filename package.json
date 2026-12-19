@@ -1,0 +1,8 @@
+{
+  "name": "global-shared-linux-terminal",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A real-time shared Alpine Linux terminal",
+  "scripts": { "start": "node server.js" },
+  "dependencies": { "express": "^4.21.2", "node-pty": "^1.0.0", "ws": "^8.18.0" }
+}
