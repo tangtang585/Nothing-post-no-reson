@@ -3,6 +3,10 @@ const http = require("http");
 const path = require("path");
 const fs = require("fs/promises");
 const os = require("os");
+const crypto = require("crypto");
+const session = require("express-session");
+const passport = require("passport");
+const GoogleStrategy = require("passport-google-oauth20").Strategy;
 const { WebSocketServer, WebSocket } = require("ws");
 
 const PORT = Number(process.env.PORT || 3000);
@@ -10,7 +14,48 @@ const MAX_CLIENTS = 25;
 const WORKSPACE = path.resolve("/workspace");
 const app = express();
 app.disable("x-powered-by");
+app.set("trust proxy", 1);
+app.use(session({
+  name: "global_terminal_session",
+  secret: process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex"),
+  resave: false,
+  saveUninitialized: false,
+  cookie: { httpOnly: true, secure: "auto", sameSite: "lax", maxAge: 7 * 24 * 60 * 60 * 1000 }
+}));
+app.use(passport.initialize());
+app.use(passport.session());
+passport.serializeUser((user, done) => done(null, user));
+passport.deserializeUser((user, done) => done(null, user));
+if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
+  passport.use(new GoogleStrategy({
+    clientID: process.env.GOOGLE_CLIENT_ID,
+    clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+    callbackURL: process.env.GOOGLE_CALLBACK_URL || "https://global-shared-linux-terminal.onrender.com/auth/google/callback",
+    state: true
+  }, (_accessToken, _refreshToken, profile, done) => {
+    const email = (profile.emails || []).find(item => item.verified !== false)?.value || null;
+    done(null, { id: profile.id, displayName: profile.displayName || "Google user", email });
+  }));
+}
 app.use(express.static(path.join(__dirname, "public")));
+app.get("/auth/google", (req, res, next) => {
+  if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) return res.status(503).send("Google sign-in is not configured yet.");
+  passport.authenticate("google", { scope: ["profile", "email"] })(req, res, next);
+});
+app.get("/auth/google/callback",
+  passport.authenticate("google", { failureRedirect: "/?login=failed" }),
+  (_req, res) => res.redirect("/")
+);
+app.get("/api/me", (req, res) => {
+  if (req.isAuthenticated && req.isAuthenticated()) return res.json({ authenticated: true, user: req.user });
+  res.json({ authenticated: false, user: null });
+});
+app.post("/auth/logout", (req, res, next) => {
+  req.logout(err => {
+    if (err) return next(err);
+    req.session.destroy(() => res.clearCookie("global_terminal_session", { httpOnly: true, secure: "auto", sameSite: "lax" }).json({ ok: true }));
+  });
+});
 app.get("/health", (_req, res) => res.json({ ok: true, os: "Alpine Linux" }));
 
 const server = http.createServer(app);
