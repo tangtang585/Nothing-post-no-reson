@@ -28,12 +28,6 @@ app.use(sessionMiddleware);
 app.use(passport.initialize());
 app.use(passport.session());
 
-// BrowserPod requires cross-origin isolation for shared WebAssembly memory.
-app.use((_req, res, next) => {
-  res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
-  res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
-  next();
-});
 passport.serializeUser((user, done) => done(null, user));
 passport.deserializeUser((user, done) => done(null, user));
 
@@ -58,27 +52,6 @@ app.get("/auth/google/callback",
   passport.authenticate("google", { failureRedirect: "/?login=failed" }),
   (_req, res) => res.redirect("/")
 );
-app.get("/api/pod-identity", (req, res) => {
-  const authenticated = !!(req.isAuthenticated && req.isAuthenticated());
-  let identity;
-  if (authenticated) {
-    identity = "google:" + String(req.user.id);
-  } else {
-    const cookieName = "global_terminal_guest";
-    const cookieHeader = req.headers.cookie || "";
-    const match = cookieHeader.match(new RegExp("(?:^|;\\s*)" + cookieName + "=([^;]+)"));
-    let token = match ? decodeURIComponent(match[1]) : "";
-    if (!/^[a-f0-9]{64}$/.test(token)) {
-      token = crypto.randomBytes(32).toString("hex");
-      res.append("Set-Cookie", cookieName + "=" + token + "; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Lax");
-    }
-    identity = "guest:" + token;
-  }
-  const secret = process.env.SESSION_SECRET || "temporary-browserpod-key";
-  const storageKey = "global-terminal-" + crypto.createHmac("sha256", secret).update(identity).digest("hex");
-  res.set("Cache-Control", "no-store");
-  res.json({ storageKey, accountType: authenticated ? "google" : "guest" });
-});
 app.get("/api/me", (req, res) => {
   if (req.isAuthenticated && req.isAuthenticated()) return res.json({ authenticated: true, user: req.user });
   res.json({ authenticated: false, user: null });
