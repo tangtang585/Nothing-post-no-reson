@@ -4,5 +4,5 @@
   "private": true,
   "description": "A real-time shared Alpine Linux terminal",
   "scripts": { "start": "node server.js" },
-  "dependencies": { "express": "^4.21.2", "node-pty": "^1.0.0", "ws": "^8.18.0" }
+  "dependencies": { "express": "^4.21.2", "ws": "^8.18.0" }
 }
