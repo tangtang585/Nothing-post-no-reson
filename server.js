@@ -11,21 +11,25 @@ const { WebSocketServer, WebSocket } = require("ws");
 
 const PORT = Number(process.env.PORT || 3000);
 const MAX_CLIENTS = 25;
-const WORKSPACE = path.resolve("/workspace");
+const MAX_ROOM_CLIENTS = 10;
+const WORKSPACE_ROOT = path.resolve("/workspace");
 const app = express();
 app.disable("x-powered-by");
 app.set("trust proxy", 1);
-app.use(session({
+
+const sessionMiddleware = session({
   name: "global_terminal_session",
   secret: process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex"),
   resave: false,
   saveUninitialized: false,
   cookie: { httpOnly: true, secure: "auto", sameSite: "lax", maxAge: 7 * 24 * 60 * 60 * 1000 }
-}));
+});
+app.use(sessionMiddleware);
 app.use(passport.initialize());
 app.use(passport.session());
 passport.serializeUser((user, done) => done(null, user));
 passport.deserializeUser((user, done) => done(null, user));
+
 if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
   passport.use(new GoogleStrategy({
     clientID: process.env.GOOGLE_CLIENT_ID,
@@ -37,6 +41,7 @@ if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
     done(null, { id: profile.id, displayName: profile.displayName || "Google user", email });
   }));
 }
+
 app.use(express.static(path.join(__dirname, "public")));
 app.get("/auth/google", (req, res, next) => {
   if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) return res.status(503).send("Google sign-in is not configured yet.");
@@ -50,6 +55,18 @@ app.get("/api/me", (req, res) => {
   if (req.isAuthenticated && req.isAuthenticated()) return res.json({ authenticated: true, user: req.user });
   res.json({ authenticated: false, user: null });
 });
+
+// A short-lived, one-use ticket lets the WebSocket identify the signed-in user
+// without trusting a user ID supplied by browser JavaScript.
+const wsTickets = new Map();
+app.get("/api/ws-ticket", (req, res) => {
+  const ticket = crypto.randomBytes(24).toString("hex");
+  const user = req.isAuthenticated && req.isAuthenticated() ? req.user : null;
+  const roomId = user ? "user-" + crypto.createHash("sha256").update(String(user.id)).digest("hex").slice(0, 32) : "guest";
+  wsTickets.set(ticket, { roomId, expires: Date.now() + 30_000 });
+  res.set("Cache-Control", "no-store");
+  res.json({ ticket });
+});
 app.post("/auth/logout", (req, res, next) => {
   req.logout(err => {
     if (err) return next(err);
@@ -60,24 +77,41 @@ app.get("/health", (_req, res) => res.json({ ok: true, os: "Alpine Linux" }));
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, maxPayload: 2048 });
-const clients = new Set();
-let history = "\x1b[32mShared Alpine Linux terminal ready. Type help for allowed commands.\x1b[0m\r\neveryone@alpine:/workspace$ ";
-let lineBuffer = "";
-let lastWasCR = false;
-let lastActivity = Date.now();
+const rooms = new Map();
+const allClients = new Set();
 
-function broadcastOutput(data) {
-  history = (history + data).slice(-64000);
+function getRoom(roomId) {
+  if (!rooms.has(roomId)) {
+    const isGuest = roomId === "guest";
+    const dirName = isGuest ? "guest" : roomId;
+    rooms.set(roomId, {
+      id: roomId,
+      workspace: path.join(WORKSPACE_ROOT, dirName),
+      prompt: isGuest ? "guest@alpine" : "user@alpine",
+      history: "",
+      lineBuffer: "",
+      lastWasCR: false,
+      clients: new Set(),
+      queue: Promise.resolve()
+    });
+  }
+  return rooms.get(roomId);
+}
+function broadcast(room, data) {
+  room.history = (room.history + data).slice(-64000);
   const msg = JSON.stringify({ type: "output", data });
-  for (const c of clients) if (c.readyState === WebSocket.OPEN) c.send(msg);
+  for (const c of room.clients) if (c.readyState === WebSocket.OPEN) c.send(msg);
 }
-function broadcastUsers() {
-  const msg = JSON.stringify({ type: "users", users: clients.size });
-  for (const c of clients) if (c.readyState === WebSocket.OPEN) c.send(msg);
+function prompt(room) {
+  return room.prompt + ":/workspace$ ";
 }
-function safeWorkspacePath(input) {
-  const target = path.resolve(WORKSPACE, input || ".");
-  if (target !== WORKSPACE && !target.startsWith(WORKSPACE + path.sep)) return null;
+function broadcastUsers(room) {
+  const msg = JSON.stringify({ type: "users", users: room.clients.size });
+  for (const c of room.clients) if (c.readyState === WebSocket.OPEN) c.send(msg);
+}
+function safeWorkspacePath(room, input) {
+  const target = path.resolve(room.workspace, input || ".");
+  if (target !== room.workspace && !target.startsWith(room.workspace + path.sep)) return null;
   return target;
 }
 function parseArgs(text) {
@@ -85,90 +119,133 @@ function parseArgs(text) {
   const matches = text.match(/"[^"]*"|'[^']*'|[^\s]+/g) || [];
   return matches.map(x => x.startsWith('"') || x.startsWith("'") ? x.slice(1, -1) : x);
 }
-async function runCommand(raw) {
+async function runCommand(room, raw) {
   const trimmed = raw.trim();
   if (!trimmed) return "";
   const parts = parseArgs(trimmed);
   if (!parts || !parts.length) return "Unsupported characters. Shell operators and scripting are disabled.";
   const [cmd, ...args] = parts;
-  if (cmd === "help") return [
-    "Available commands:",
-    "  help       show this help",
-    "  clear      clear everyone's terminal view",
-    "  pwd        show shared working directory",
-    "  whoami     show shared user",
-    "  id         show user identity",
-    "  uname      show Linux system information",
-    "  hostname   show container hostname",
-    "  date       show current date and time",
-    "  ls [path]  list files in /workspace",
-    "  cat FILE   read a text file in /workspace",
-    "  echo TEXT  print text",
+  const baseHelp = [
+    "Available safe workspace commands:",
+    "  help                 show this help",
+    "  clear                clear this room's terminal",
+    "  pwd                  show your workspace directory",
+    "  whoami               show guest or signed-in user",
+    "  id                   show sandbox identity",
+    "  uname [-a]            show Linux system information",
+    "  hostname              show container hostname",
+    "  date                  show current date and time",
+    "  ls [path]             list workspace files",
+    "  mkdir NAME            create a directory",
+    "  touch FILE            create an empty file",
+    "  write FILE TEXT       create/replace a text file",
+    "  cat FILE              read a text file",
+    "  echo TEXT             print text",
     "",
-    "This public terminal intentionally disables arbitrary shell commands, scripts,",
-    "network access commands, and file modification. All visitors share one view."
-  ].join("\r\n");
-  if (cmd === "clear") { history = ""; broadcastOutput("\x1b[2J\x1b[H"); return ""; }
+    "Each Google account has a private temporary workspace.",
+    "All guests share one separate temporary workspace.",
+    "This is a restricted command console, not an unrestricted shell."
+  ];
+  if (cmd === "help") return baseHelp.join("\r\n");
+  if (cmd === "clear") { room.history = ""; broadcast(room, "\x1b[2J\x1b[H"); return ""; }
   if (cmd === "pwd") return "/workspace";
-  if (cmd === "whoami") return "everyone";
-  if (cmd === "id") return "uid=1000(everyone) gid=1000(everyone) groups=1000(everyone)";
+  if (cmd === "whoami") return room.id === "guest" ? "guest" : "google-user";
+  if (cmd === "id") return "uid=1000(terminal) gid=1000(terminal) groups=1000(terminal)";
   if (cmd === "hostname") return os.hostname();
   if (cmd === "date") return new Date().toString();
   if (cmd === "uname") return args.includes("-a") ? "Linux " + os.hostname() + " " + os.release() + " " + os.arch() + " Alpine Linux" : "Linux";
   if (cmd === "echo") return args.join(" ");
   if (cmd === "ls") {
-    const target = safeWorkspacePath(args[0] || ".");
-    if (!target) return "ls: path is outside /workspace";
+    const target = safeWorkspacePath(room, args[0] || ".");
+    if (!target) return "ls: path is outside your workspace";
     try { return (await fs.readdir(target, { withFileTypes: true })).map(e => e.name + (e.isDirectory() ? "/" : "")).join("  ") || "(empty)"; }
     catch { return "ls: cannot access path"; }
   }
+  if (cmd === "mkdir") {
+    if (args.length !== 1) return "usage: mkdir NAME";
+    const target = safeWorkspacePath(room, args[0]);
+    if (!target) return "mkdir: path is outside your workspace";
+    try { await fs.mkdir(target); return ""; } catch { return "mkdir: could not create directory"; }
+  }
+  if (cmd === "touch") {
+    if (args.length !== 1) return "usage: touch FILE";
+    const target = safeWorkspacePath(room, args[0]);
+    if (!target) return "touch: path is outside your workspace";
+    try {
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      const handle = await fs.open(target, "a");
+      await handle.close();
+      return "";
+    } catch { return "touch: could not create file"; }
+  }
+  if (cmd === "write") {
+    if (args.length < 2) return "usage: write FILE TEXT";
+    const target = safeWorkspacePath(room, args[0]);
+    const content = args.slice(1).join(" ");
+    if (!target) return "write: path is outside your workspace";
+    if (content.length > 16000) return "write: text is limited to 16 KB";
+    try {
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.writeFile(target, content, { encoding: "utf8", flag: "w" });
+      return "";
+    } catch { return "write: could not save file"; }
+  }
   if (cmd === "cat") {
     if (args.length !== 1) return "usage: cat FILE";
-    const target = safeWorkspacePath(args[0]);
-    if (!target) return "cat: path is outside /workspace";
+    const target = safeWorkspacePath(room, args[0]);
+    if (!target) return "cat: path is outside your workspace";
     try {
       const stat = await fs.stat(target);
       if (!stat.isFile() || stat.size > 16000) return "cat: only text files up to 16 KB are allowed";
       return await fs.readFile(target, "utf8");
     } catch { return "cat: cannot read file"; }
   }
-  return "Command not available in this public safe terminal. Type help.";
+  return "Command not available in this restricted terminal. Type help.";
 }
-let commandQueue = Promise.resolve();
-async function submitLine() {
-  const command = lineBuffer;
-  lineBuffer = "";
-  broadcastOutput("\r\n");
-  commandQueue = commandQueue.then(async () => {
-    const result = await runCommand(command);
-    if (result) broadcastOutput(result + "\r\n");
-    broadcastOutput("everyone@alpine:/workspace$ ");
-    lastActivity = Date.now();
-  }).catch(() => broadcastOutput("Command failed.\r\neveryone@alpine:/workspace$ "));
+function submitLine(room) {
+  const command = room.lineBuffer;
+  room.lineBuffer = "";
+  broadcast(room, "\r\n");
+  room.queue = room.queue.then(async () => {
+    const result = await runCommand(room, command);
+    if (result) broadcast(room, result + "\r\n");
+    broadcast(room, prompt(room));
+  }).catch(() => broadcast(room, "Command failed.\r\n" + prompt(room)));
 }
-function handleInput(data) {
+function handleInput(room, data) {
   for (const ch of data) {
-    if (ch === "\n" && lastWasCR) { lastWasCR = false; continue; }
-    if (ch === "\r" || ch === "\n") { lastWasCR = ch === "\r"; submitLine(); continue; }
-    lastWasCR = false;
-    if (ch === "\u0003") { lineBuffer = ""; broadcastOutput("^C\r\neveryone@alpine:/workspace$ "); continue; }
+    if (ch === "\n" && room.lastWasCR) { room.lastWasCR = false; continue; }
+    if (ch === "\r" || ch === "\n") { room.lastWasCR = ch === "\r"; submitLine(room); continue; }
+    room.lastWasCR = false;
+    if (ch === "\u0003") { room.lineBuffer = ""; broadcast(room, "^C\r\n" + prompt(room)); continue; }
     if (ch === "\u007f" || ch === "\b") {
-      if (lineBuffer.length) { lineBuffer = lineBuffer.slice(0, -1); broadcastOutput("\b \b"); }
+      if (room.lineBuffer.length) { room.lineBuffer = room.lineBuffer.slice(0, -1); broadcast(room, "\b \b"); }
       continue;
     }
-    if (ch >= " " && ch !== "\u007f" && lineBuffer.length < 240) {
-      lineBuffer += ch;
-      broadcastOutput(ch);
+    if (ch >= " " && ch !== "\u007f" && room.lineBuffer.length < 240) {
+      room.lineBuffer += ch;
+      broadcast(room, ch);
     }
   }
-  lastActivity = Date.now();
 }
-wss.on("connection", ws => {
-  if (clients.size >= MAX_CLIENTS) return ws.close(1013, "Room is full");
-  clients.add(ws);
-  ws.send(JSON.stringify({ type: "status", users: clients.size }));
-  ws.send(JSON.stringify({ type: "output", data: history }));
-  broadcastUsers();
+wss.on("connection", (ws, req) => {
+  const url = new URL(req.url, "http://localhost");
+  const ticket = url.searchParams.get("ticket");
+  const record = ticket && wsTickets.get(ticket);
+  if (!record || record.expires < Date.now()) {
+    if (ticket) wsTickets.delete(ticket);
+    return ws.close(1008, "Please reconnect");
+  }
+  wsTickets.delete(ticket);
+  if (allClients.size >= MAX_CLIENTS) return ws.close(1013, "Server is full");
+  const room = getRoom(record.roomId);
+  if (room.clients.size >= MAX_ROOM_CLIENTS) return ws.close(1013, "Workspace is full");
+  allClients.add(ws);
+  room.clients.add(ws);
+  fs.mkdir(room.workspace, { recursive: true }).catch(() => {});
+  ws.send(JSON.stringify({ type: "status", users: room.clients.size }));
+  ws.send(JSON.stringify({ type: "output", data: room.history || "\x1b[32mTemporary Alpine workspace ready. Type help.\x1b[0m\r\n" + prompt(room) }));
+  broadcastUsers(room);
   let recent = [];
   ws.on("message", raw => {
     let msg; try { msg = JSON.parse(raw.toString()); } catch { return; }
@@ -177,8 +254,12 @@ wss.on("connection", ws => {
     recent = recent.filter(t => now - t < 1000);
     if (recent.length >= 80) return;
     recent.push(now);
-    handleInput(msg.data);
+    handleInput(room, msg.data);
   });
-  ws.on("close", () => { clients.delete(ws); broadcastUsers(); });
+  ws.on("close", () => {
+    allClients.delete(ws);
+    room.clients.delete(ws);
+    broadcastUsers(room);
+  });
 });
-server.listen(PORT, "0.0.0.0", () => console.log("Shared Alpine terminal listening on " + PORT));
+server.listen(PORT, "0.0.0.0", () => console.log("Private/guest temporary workspaces listening on " + PORT));
