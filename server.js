@@ -1,11 +1,13 @@
 const express = require("express");
 const http = require("http");
 const path = require("path");
-const pty = require("node-pty");
+const fs = require("fs/promises");
+const os = require("os");
 const { WebSocketServer, WebSocket } = require("ws");
 
 const PORT = Number(process.env.PORT || 3000);
 const MAX_CLIENTS = 25;
+const WORKSPACE = path.resolve("/workspace");
 const app = express();
 app.disable("x-powered-by");
 app.use(express.static(path.join(__dirname, "public")));
@@ -14,52 +16,124 @@ app.get("/health", (_req, res) => res.json({ ok: true, os: "Alpine Linux" }));
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, maxPayload: 2048 });
 const clients = new Set();
-let shell = null;
+let history = "\x1b[32mShared Alpine Linux terminal ready. Type help for allowed commands.\x1b[0m\r\neveryone@alpine:/workspace$ ";
+let lineBuffer = "";
+let lastWasCR = false;
 let lastActivity = Date.now();
 
-function broadcast(message) {
-  const data = JSON.stringify(message);
-  for (const client of clients) if (client.ws.readyState === WebSocket.OPEN) client.ws.send(data);
+function broadcastOutput(data) {
+  history = (history + data).slice(-64000);
+  const msg = JSON.stringify({ type: "output", data });
+  for (const c of clients) if (c.readyState === WebSocket.OPEN) c.send(msg);
 }
-function startShell() {
-  if (shell) return;
-  shell = pty.spawn("/bin/ash", ["-l"], {
-    name: "xterm-256color", cols: 100, rows: 28, cwd: "/workspace",
-    env: { HOME: "/workspace", PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", TERM: "xterm-256color" }
-  });
-  shell.onData(data => { lastActivity = Date.now(); broadcast({ type: "output", data }); });
-  shell.onExit(({ exitCode }) => { broadcast({ type: "notice", message: "The shared shell exited (" + exitCode + "). Reconnecting will start a new session." }); shell = null; });
+function broadcastUsers() {
+  const msg = JSON.stringify({ type: "users", users: clients.size });
+  for (const c of clients) if (c.readyState === WebSocket.OPEN) c.send(msg);
 }
-startShell();
-
+function safeWorkspacePath(input) {
+  const target = path.resolve(WORKSPACE, input || ".");
+  if (target !== WORKSPACE && !target.startsWith(WORKSPACE + path.sep)) return null;
+  return target;
+}
+function parseArgs(text) {
+  if (/[;&|<>\\`$]/.test(text)) return null;
+  const matches = text.match(/"[^"]*"|'[^']*'|[^\s]+/g) || [];
+  return matches.map(x => x.startsWith('"') || x.startsWith("'") ? x.slice(1, -1) : x);
+}
+async function runCommand(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const parts = parseArgs(trimmed);
+  if (!parts || !parts.length) return "Unsupported characters. Shell operators and scripting are disabled.";
+  const [cmd, ...args] = parts;
+  if (cmd === "help") return [
+    "Available commands:",
+    "  help       show this help",
+    "  clear      clear everyone's terminal view",
+    "  pwd        show shared working directory",
+    "  whoami     show shared user",
+    "  id         show user identity",
+    "  uname      show Linux system information",
+    "  hostname   show container hostname",
+    "  date       show current date and time",
+    "  ls [path]  list files in /workspace",
+    "  cat FILE   read a text file in /workspace",
+    "  echo TEXT  print text",
+    "",
+    "This public terminal intentionally disables arbitrary shell commands, scripts,",
+    "network access commands, and file modification. All visitors share one view."
+  ].join("\r\n");
+  if (cmd === "clear") { history = ""; broadcastOutput("\x1b[2J\x1b[H"); return ""; }
+  if (cmd === "pwd") return "/workspace";
+  if (cmd === "whoami") return "everyone";
+  if (cmd === "id") return "uid=1000(everyone) gid=1000(everyone) groups=1000(everyone)";
+  if (cmd === "hostname") return os.hostname();
+  if (cmd === "date") return new Date().toString();
+  if (cmd === "uname") return args.includes("-a") ? "Linux " + os.hostname() + " " + os.release() + " " + os.arch() + " Alpine Linux" : "Linux";
+  if (cmd === "echo") return args.join(" ");
+  if (cmd === "ls") {
+    const target = safeWorkspacePath(args[0] || ".");
+    if (!target) return "ls: path is outside /workspace";
+    try { return (await fs.readdir(target, { withFileTypes: true })).map(e => e.name + (e.isDirectory() ? "/" : "")).join("  ") || "(empty)"; }
+    catch { return "ls: cannot access path"; }
+  }
+  if (cmd === "cat") {
+    if (args.length !== 1) return "usage: cat FILE";
+    const target = safeWorkspacePath(args[0]);
+    if (!target) return "cat: path is outside /workspace";
+    try {
+      const stat = await fs.stat(target);
+      if (!stat.isFile() || stat.size > 16000) return "cat: only text files up to 16 KB are allowed";
+      return await fs.readFile(target, "utf8");
+    } catch { return "cat: cannot read file"; }
+  }
+  return "Command not available in this public safe terminal. Type help.";
+}
+let commandQueue = Promise.resolve();
+async function submitLine() {
+  const command = lineBuffer;
+  lineBuffer = "";
+  broadcastOutput("\r\n");
+  commandQueue = commandQueue.then(async () => {
+    const result = await runCommand(command);
+    if (result) broadcastOutput(result + "\r\n");
+    broadcastOutput("everyone@alpine:/workspace$ ");
+    lastActivity = Date.now();
+  }).catch(() => broadcastOutput("Command failed.\r\neveryone@alpine:/workspace$ "));
+}
+function handleInput(data) {
+  for (const ch of data) {
+    if (ch === "\n" && lastWasCR) { lastWasCR = false; continue; }
+    if (ch === "\r" || ch === "\n") { lastWasCR = ch === "\r"; submitLine(); continue; }
+    lastWasCR = false;
+    if (ch === "\u0003") { lineBuffer = ""; broadcastOutput("^C\r\neveryone@alpine:/workspace$ "); continue; }
+    if (ch === "\u007f" || ch === "\b") {
+      if (lineBuffer.length) { lineBuffer = lineBuffer.slice(0, -1); broadcastOutput("\b \b"); }
+      continue;
+    }
+    if (ch >= " " && ch !== "\u007f" && lineBuffer.length < 240) {
+      lineBuffer += ch;
+      broadcastOutput(ch);
+    }
+  }
+  lastActivity = Date.now();
+}
 wss.on("connection", ws => {
   if (clients.size >= MAX_CLIENTS) return ws.close(1013, "Room is full");
-  const client = { ws, cols: 100, rows: 28, recent: [] };
-  clients.add(client);
+  clients.add(ws);
   ws.send(JSON.stringify({ type: "status", users: clients.size }));
-  broadcast({ type: "users", users: clients.size });
+  ws.send(JSON.stringify({ type: "output", data: history }));
+  broadcastUsers();
+  let recent = [];
   ws.on("message", raw => {
     let msg; try { msg = JSON.parse(raw.toString()); } catch { return; }
-    if (msg.type === "resize") {
-      client.cols = Math.max(40, Math.min(160, Number(msg.cols) || 100));
-      client.rows = Math.max(10, Math.min(55, Number(msg.rows) || 28));
-      if (shell) { try { shell.resize(client.cols, client.rows); } catch {} }
-      return;
-    }
-    if (msg.type !== "input" || typeof msg.data !== "string" || msg.data.length > 1024) return;
+    if (msg.type !== "input" || typeof msg.data !== "string" || msg.data.length > 256) return;
     const now = Date.now();
-    client.recent = client.recent.filter(t => now - t < 1000);
-    if (client.recent.length >= 10) return;
-    client.recent.push(now);
-    if (!shell) startShell();
-    if (shell) { lastActivity = now; shell.write(msg.data); }
+    recent = recent.filter(t => now - t < 1000);
+    if (recent.length >= 80) return;
+    recent.push(now);
+    handleInput(msg.data);
   });
-  ws.on("close", () => { clients.delete(client); broadcast({ type: "users", users: clients.size }); });
+  ws.on("close", () => { clients.delete(ws); broadcastUsers(); });
 });
-setInterval(() => {
-  if (!clients.size && shell && Date.now() - lastActivity > 30 * 60 * 1000) {
-    try { shell.kill(); } catch {} shell = null; lastActivity = Date.now();
-  }
-}, 60000).unref();
-
 server.listen(PORT, "0.0.0.0", () => console.log("Shared Alpine terminal listening on " + PORT));
